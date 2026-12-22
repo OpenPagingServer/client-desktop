@@ -18,6 +18,8 @@
       <string id="KerberosDisabled">Disabled</string>
       <string id="KerberosAllowed">Allowed</string>
       <string id="KerberosEnforced">Enforced</string>
+      <string id="Debug">Debug logging</string>
+      <string id="Debug_Help">Controls diagnostic logging for the desktop client. Logging is disabled by default. When enabled, all diagnostics are written to client.log.</string>
     </stringTable>
     <presentationTable>
       <presentation id="ServerAddress">
@@ -33,6 +35,9 @@
       </presentation>
       <presentation id="KerberosAutoLogin">
         <dropdownList refId="KerberosAutoLoginValue" defaultItem="1">Automatic Login mode:</dropdownList>
+      </presentation>
+      <presentation id="Debug">
+        <checkBox refId="DebugValue">Enable debug logging</checkBox>
       </presentation>
     </presentationTable>
   </resources>

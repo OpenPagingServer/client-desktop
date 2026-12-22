@@ -55,5 +55,15 @@
         </enum>
       </elements>
     </policy>
+    <policy name="Debug" class="Both" displayName="$(string.Debug)" explainText="$(string.Debug_Help)" presentation="$(presentation.Debug)" key="Software\Policies\OpenPagingServer\DesktopClient">
+      <parentCategory ref="DesktopClient" />
+      <supportedOn ref="SUPPORTED_Windows10" />
+      <elements>
+        <boolean id="DebugValue" valueName="Debug">
+          <trueValue><decimal value="1" /></trueValue>
+          <falseValue><decimal value="0" /></falseValue>
+        </boolean>
+      </elements>
+    </policy>
   </policies>
 </policyDefinitions>

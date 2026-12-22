@@ -75,15 +75,14 @@ import tkinter as tk
 from tkinter import font as tkfont
 
 APP_FALLBACK_NAME = "Open Paging Server"
-APP_VERSION = "0.7.9"
+APP_VERSION = "0.7.0"
 DESKTOP_CLIENT_HEADER = "x-ops-desktop-client"
 ENFORCED_AUTO_LOGIN_HEADER = "X-OPS-Enforced-Auto-Login"
 CLIENT_OS_HEADER = "X-OPS-Client-OS"
 EXTERNAL_BROWSER_SCHEMES = {"http", "https", "mailto", "tel"}
 CONFIG_DIR = Path(os.getenv("APPDATA") or Path.home()) / "OpenPagingServerClient"
 CONFIG_FILE = CONFIG_DIR / "config.json"
-KERBEROS_LOG_FILE = CONFIG_DIR / "automatic-login.log"
-CONNECTION_LOG_FILE = CONFIG_DIR / "connection.log"
+LOG_FILE = CONFIG_DIR / "client.log"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE = "OpenPagingServerClient"
 POLICY_KEY = r"Software\Policies\OpenPagingServer\DesktopClient"
@@ -92,6 +91,7 @@ POLICY_VALUE_NAMES = {
     "require_uac": "RequireUAC",
     "launch_at_startup": "LaunchAtStartup",
     "kerberos_auto_login_policy": "KerberosAutoLogin",
+    "debug": "Debug",
 }
 
 KERBEROS_POLICY_DISABLED = 0
@@ -138,30 +138,39 @@ _popup_proc_refs: list = []
 _dpi_proc_refs: list = []
 
 
-def kerberos_log(message):
-    """Write bounded diagnostics without recording tickets, tokens, or keys."""
+_debug_logging_enabled = False
+_debug_log_lock = threading.Lock()
+
+
+def set_debug_logging(enabled):
+    global _debug_logging_enabled
+    _debug_logging_enabled = bool(enabled)
+
+
+def debug_log(category, message):
+    """Write bounded diagnostics to the single client log when Debug is enabled."""
+    if not _debug_logging_enabled:
+        return
     try:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        if KERBEROS_LOG_FILE.exists() and KERBEROS_LOG_FILE.stat().st_size > 128 * 1024:
-            KERBEROS_LOG_FILE.replace(KERBEROS_LOG_FILE.with_suffix(".log.old"))
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with KERBEROS_LOG_FILE.open("a", encoding="utf-8") as handle:
-            handle.write(f"{timestamp} {str(message or '')[:1000]}\n")
+        with _debug_log_lock:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            if LOG_FILE.exists() and LOG_FILE.stat().st_size > 128 * 1024:
+                LOG_FILE.write_text("", encoding="utf-8")
+            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            with LOG_FILE.open("a", encoding="utf-8") as handle:
+                handle.write(f"{timestamp} [{category}] {str(message or '')[:1000]}\n")
     except Exception:
         pass
+
+
+def kerberos_log(message):
+    """Write Automatic Login diagnostics without recording tickets, tokens, or keys."""
+    debug_log("Automatic Login", message)
 
 
 def connection_log(message):
-    """Write bounded connection diagnostics without recording credentials."""
-    try:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        if CONNECTION_LOG_FILE.exists() and CONNECTION_LOG_FILE.stat().st_size > 128 * 1024:
-            CONNECTION_LOG_FILE.replace(CONNECTION_LOG_FILE.with_suffix(".log.old"))
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with CONNECTION_LOG_FILE.open("a", encoding="utf-8") as handle:
-            handle.write(f"{timestamp} {str(message or '')[:1000]}\n")
-    except Exception:
-        pass
+    """Write connection diagnostics without recording credentials."""
+    debug_log("Connection", message)
 _dpi_hooked_hwnds: set = set()
 _SINGLE_INSTANCE_HANDLES: list = []
 
@@ -929,19 +938,27 @@ def parse_ts(value):
 class AudioPlayer:
     def __init__(self, on_state_change=None):
         self.lock = threading.Lock()
+        self.device_lock = threading.RLock()
         self.device = None
         self.playing = False
         self.current_path = ""
         self.mode = "idle"
         self.active_broadcast_id = ""
         self.live_paused = False
-        self.live_queue = deque()
-        self.live_queue_max = 180
-        self.live_last_chunk = b""
-        self.live_gap_repeats = 0
+        self.live_queue = bytearray()
+        self.live_format = (8000, 1)
+        self.live_buffering = True
+        self.live_target_buffer_ms = 80
         self.live_stream_closed = False
+        self.live_resume_eligible = False
         self.live_stop_event = threading.Event()
-        self._live_frame_event = threading.Event()
+        self.live_state_changed = threading.Event()
+        self.live_last_callback = 0.0
+        self.live_watchdog = None
+        self.recording_write_lock = threading.RLock()
+        self.recording_jobs = queue.Queue()
+        self.recording_frame_slots = threading.BoundedSemaphore(256)
+        self.recording_worker = None
         self.recordings = {}
         self.on_state_change = on_state_change
 
@@ -952,122 +969,92 @@ class AudioPlayer:
             except Exception:
                 pass
 
-    def _silence_chunk(self, frames=160):
-        return b"\x00" * max(1, int(frames)) * 2
-
     def _live_generator(self):
-        buffer = bytearray()
-        live_buffering = True
-        num_frames = (yield b"") or 160
+        num_frames = yield b""
         while not self.live_stop_event.is_set():
-            bytes_needed = (num_frames or 160) * 2
-            chunk = None
-            active = False
-            notify = False
-            
+            self.live_last_callback = time.monotonic()
             with self.lock:
-                active = bool(self.mode == "live" and not self.live_paused)
-                if active:
-                    while self.live_queue:
-                        buffer.extend(self.live_queue.popleft())
-                    
-                    if not buffer and self.live_stream_closed:
-                        self.live_paused = True
-                        self.playing = False
-                        self.live_last_chunk = b""
-                        self.live_gap_repeats = 0
-                        notify = True
-            
-            if active and live_buffering and not self.live_stream_closed:
-                target_buffer_size = 5 * bytes_needed
-                if len(buffer) < target_buffer_size:
-                    start_wait = time.time()
-                    while len(buffer) < target_buffer_size and not self.live_stream_closed:
-                        if time.time() - start_wait > 0.20:
-                            break
-                        self._live_frame_event.wait(timeout=0.01)
-                        self._live_frame_event.clear()
-                        with self.lock:
-                            while self.live_queue:
-                                buffer.extend(self.live_queue.popleft())
-                
-                if len(buffer) >= target_buffer_size or self.live_stream_closed:
-                    live_buffering = False
+                rate, channels = self.live_format
+                frame_bytes = channels * 2
+                needed = (num_frames or rate // 50) * frame_bytes
+                pcm = b""
+                if self.mode == "live" and not self.live_paused:
+                    target = min(rate * channels, max(needed, rate * frame_bytes * self.live_target_buffer_ms // 1000))
+                    if self.live_stream_closed or len(self.live_queue) >= target:
+                        self.live_buffering = False
+                    if not self.live_buffering:
+                        pcm = bytes(self.live_queue[:needed])
+                        del self.live_queue[:needed]
+                        if self.live_stream_closed and not self.live_queue:
+                            self.live_paused = True
+                            self.playing = False
+                            self.live_state_changed.set()
+                        elif len(pcm) < needed:
+                            self.live_buffering = True
+                            self.live_target_buffer_ms = min(240, self.live_target_buffer_ms + 40)
+            num_frames = yield pcm.ljust(needed, b"\x00")
 
-            if active and not live_buffering and len(buffer) < bytes_needed and not self.live_stream_closed:
-                start_wait = time.time()
-                while len(buffer) < bytes_needed and not self.live_stream_closed:
-                    if time.time() - start_wait > 0.015:
-                        break
-                    self._live_frame_event.wait(timeout=0.005)
-                    self._live_frame_event.clear()
-                    with self.lock:
-                        while self.live_queue:
-                            buffer.extend(self.live_queue.popleft())
-                
-                if len(buffer) < bytes_needed and not self.live_stream_closed:
-                    live_buffering = True
-
-            if active and live_buffering:
-                chunk = self._silence_chunk(num_frames or 160)
-            elif len(buffer) >= bytes_needed:
-                chunk = bytes(buffer[:bytes_needed])
-                del buffer[:bytes_needed]
-                self.live_last_chunk = chunk
-                self.live_gap_repeats = 0
-            elif len(buffer) > 0:
-                chunk = bytes(buffer)
-                chunk += b"\x00" * (bytes_needed - len(buffer))
-                buffer.clear()
-                self.live_last_chunk = chunk
-                self.live_gap_repeats = 0
-            else:
-                with self.lock:
-                    still_active = bool(self.mode == "live" and not self.live_paused)
-                    if (
-                        still_active
-                        and not self.live_stream_closed
-                        and self.live_last_chunk
-                        and self.live_gap_repeats < 2
-                    ):
-                        chunk = self.live_last_chunk
-                        self.live_gap_repeats += 1
-                    else:
-                        chunk = self._silence_chunk(num_frames or 160)
-            
-            if notify:
-                self._notify()
-            num_frames = (yield chunk) or 160
-
-    def _start_live_device_locked(self):
+    def _start_live_device(self):
         if miniaudio is None:
             return False
-        if self.device is not None and self.mode == "live":
+        if self.device is not None:
             return True
         try:
             self.live_stop_event.clear()
-            self.device = miniaudio.PlaybackDevice(
+            device = miniaudio.PlaybackDevice(
                 output_format=miniaudio.SampleFormat.SIGNED16,
-                nchannels=1,
-                sample_rate=8000,
+                nchannels=self.live_format[1],
+                sample_rate=self.live_format[0],
+                buffersize_msec=80,
             )
+            with self.lock:
+                self.device = device
             gen = self._live_generator()
             next(gen)
-            self.device.start(gen)
+            self.live_last_callback = time.monotonic()
+            device.start(gen)
             return True
-        except Exception:
-            self.device = None
+        except Exception as exc:
+            debug_log("audio", f"Could not start the live playback device: {exc}")
             return False
 
-    def _close_device_locked(self):
-        if self.device is not None:
+    def _watch_live_device(self):
+        while True:
+            self.live_state_changed.wait(1.0)
+            changed = self.live_state_changed.is_set()
+            self.live_state_changed.clear()
+            with self.device_lock:
+                with self.lock:
+                    active = self.mode == "live" and not self.live_paused
+                    if not active:
+                        self.live_watchdog = None
+                    device = self.device
+                if active and (
+                    device is None or not device.running
+                    or time.monotonic() - self.live_last_callback > 2.0
+                ):
+                    self._close_device()
+                    started = self._start_live_device()
+                    if not started:
+                        self._close_device()
+                    with self.lock:
+                        changed = changed or self.playing != started
+                        self.playing = started
+            if changed:
+                self._notify()
+            if not active:
+                return
+
+    def _close_device(self):
+        with self.lock:
+            device, self.device = self.device, None
+        if device is not None:
             try:
-                self.device.close()
+                device.close()
             except Exception:
                 pass
-            self.device = None
 
-    def _recording_entry(self, broadcast_id):
+    def _recording_entry(self, broadcast_id, audio_format=(8000, 1)):
         bid = str(broadcast_id or "").strip()
         if not bid:
             return None
@@ -1075,18 +1062,23 @@ class AudioPlayer:
         if entry is not None:
             return entry
         runtime_dir = Path(tempfile.gettempdir()) / "openpagingserver-runtime" / "broadcast-recordings"
-        runtime_dir.mkdir(parents=True, exist_ok=True)
         path = runtime_dir / f"desktop-broadcast-{bid}.wav"
+        handle = None
         try:
+            runtime_dir.mkdir(parents=True, exist_ok=True)
             handle = wave.open(str(path), "wb")
-            handle.setnchannels(1)
+            handle.setnchannels(audio_format[1])
             handle.setsampwidth(2)
-            handle.setframerate(8000)
-        except Exception:
-            return None
+            handle.setframerate(audio_format[0])
+        except OSError as exc:
+            debug_log("audio", f"Could not create the broadcast recording: {exc}")
         entry = {
             "path": str(path),
             "writer": handle,
+            "ready": threading.Event(),
+            "format": audio_format,
+            "wire_format": audio_format,
+            "generation": 0,
             "expires": None,
             "active": True,
             "updated_at": time.time(),
@@ -1094,14 +1086,18 @@ class AudioPlayer:
         self.recordings[bid] = entry
         return entry
 
-    def register_broadcast(self, broadcast_id, expires="", issued=""):
+    def register_broadcast(self, broadcast_id, expires="", issued="", codec="mulaw"):
         bid = str(broadcast_id or "").strip()
         if not bid:
             return
-        with self.lock:
-            entry = self._recording_entry(bid)
+        with self.recording_write_lock, self.lock:
+            audio_format = (48000, 2) if codec in {"pcm_s16le_48k_stereo", "s16le48", "pcm"} else (8000, 1)
+            entry = self._recording_entry(bid, audio_format)
             if entry is None:
                 return
+            entry["wire_format"] = audio_format
+            entry["generation"] += 1
+            entry["active"] = True
             expires_at = parse_ts(expires)
             if expires_at is None:
                 issued_at = parse_ts(issued) or datetime.now()
@@ -1110,106 +1106,158 @@ class AudioPlayer:
             entry["updated_at"] = time.time()
             self._cleanup_expired_locked()
 
-    def _cleanup_expired_locked(self):
-        now = datetime.now()
-        stale_ids = []
-        for bid, entry in list(self.recordings.items()):
-            expires_at = entry.get("expires")
-            if expires_at is None or expires_at > now:
-                continue
-            writer = entry.get("writer")
+    def _run_recording_worker(self):
+        while True:
+            operation, args = self.recording_jobs.get()
+            try:
+                operation(*args)
+            except Exception as exc:
+                debug_log("audio", f"Recording job failed: {exc}")
+            finally:
+                self.recording_jobs.task_done()
+
+    def _recording_job(self, operation, *args):
+        if self.recording_worker is None:
+            self.recording_worker = threading.Thread(target=self._run_recording_worker, daemon=True)
+            self.recording_worker.start()
+        self.recording_jobs.put_nowait((operation, args))
+
+    def _write_recording_frame(self, writer, pcm):
+        try:
+            writer.writeframesraw(pcm)
+        finally:
+            self.recording_frame_slots.release()
+
+    def _close_recording(self, writer, ready, remove_path=""):
+        try:
             if writer is not None:
+                writer.close()
+        finally:
+            if remove_path:
                 try:
-                    writer.close()
-                except Exception:
-                    pass
-                entry["writer"] = None
-            path = str(entry.get("path") or "")
-            if path:
-                try:
-                    os.remove(path)
+                    os.remove(remove_path)
                 except OSError:
                     pass
-            stale_ids.append(bid)
-        for bid in stale_ids:
-            self.recordings.pop(bid, None)
+            ready.set()
+
+    def _cleanup_expired_locked(self):
+        now = datetime.now()
+        for bid, entry in list(self.recordings.items()):
+            expires_at = entry.get("expires")
+            if expires_at is None or expires_at > now or entry["active"]:
+                continue
+            self.recordings.pop(bid)
+            self._recording_job(self._close_recording, entry["writer"], entry["ready"], str(entry.get("path") or ""))
+
+    def set_live_wire_codec(self, broadcast_id, codec):
+        with self.lock:
+            entry = self.recordings.get(broadcast_id)
+            if entry is not None:
+                entry["wire_format"] = (48000, 2) if codec == "pcm_s16le_48k_stereo" else (8000, 1)
 
     def push_live_frame(self, broadcast_id, frame):
         bid = str(broadcast_id or "").strip()
         data = bytes(frame or b"")
         if not bid or not data:
             return
-        pcm = ulaw_frame_to_pcm16(data)
-        if not pcm:
-            return
-        wav_writer = None
-        with self.lock:
-            entry = self._recording_entry(bid)
-            if entry is not None and entry.get("writer") is not None:
-                wav_writer = entry["writer"]
-                entry["updated_at"] = time.time()
-            if self.mode == "live" and self.active_broadcast_id == bid and not self.live_paused:
-                self.live_stream_closed = False
-                self.live_queue.append(pcm)
-                while len(self.live_queue) > self.live_queue_max:
-                    self.live_queue.popleft()
-                self._live_frame_event.set()
-        if wav_writer is not None:
-            try:
-                wav_writer.writeframesraw(pcm)
-            except Exception:
-                with self.lock:
-                    entry = self.recordings.get(bid)
-                    if entry and entry.get("writer") is wav_writer:
-                        try:
-                            entry["writer"].close()
-                        except Exception:
-                            pass
-                        entry["writer"] = None
+        with self.recording_write_lock:
+            with self.lock:
+                entry = self.recordings.get(bid)
+                if not entry or not entry["active"]:
+                    return
+                rate, channels = entry["format"]
+                wire_rate, wire_channels = entry["wire_format"]
+                writer = entry["writer"]
+            pcm = data if wire_channels == 2 else ulaw_frame_to_pcm16(data)
+            if len(pcm) % (wire_channels * 2):
+                return
+            if (wire_rate, wire_channels) != (rate, channels):
+                pcm = miniaudio.convert_frames(
+                    miniaudio.SampleFormat.SIGNED16, wire_channels, wire_rate, pcm,
+                    miniaudio.SampleFormat.SIGNED16, channels, rate,
+                )
+            with self.lock:
+                if self.mode == "live" and self.active_broadcast_id == bid and not self.live_paused:
+                    self.live_queue.extend(pcm)
+                    limit = rate * channels  # Half a second of signed 16-bit audio.
+                    excess = len(self.live_queue) - limit
+                    if excess > 0:
+                        del self.live_queue[:excess]
+            if writer is not None and self.recording_frame_slots.acquire(blocking=False):
+                self._recording_job(self._write_recording_frame, writer, pcm)
 
-    def end_live_stream(self, broadcast_id):
+    def resume_interrupted_audio(self, bid):
+        if not self.live_resume_eligible:
+            return
+        with self.device_lock:
+            with self.lock:
+                entry = self.recordings.get(bid)
+                if not (
+                    self.live_resume_eligible and self.mode == "live" and self.live_paused
+                    and bid != self.active_broadcast_id and entry and entry["active"]
+                ):
+                    return
+            self.start_live(bid)
+
+    def stream_generation(self, broadcast_id):
+        with self.lock:
+            entry = self.recordings.get(broadcast_id)
+            return entry["generation"] if entry else None
+
+    def end_live_stream(self, broadcast_id, generation=None, *, wait_for_recording=True):
         bid = str(broadcast_id or "").strip()
         if not bid:
             return
-        with self.lock:
+        ready = None
+        with self.recording_write_lock, self.lock:
             entry = self.recordings.get(bid)
-            if entry is not None and entry.get("writer") is not None:
-                try:
-                    entry["writer"].close()
-                except Exception:
-                    pass
-                entry["writer"] = None
+            if generation is not None and (entry is None or entry["generation"] != generation):
+                return False
+            if entry is not None and entry["active"]:
+                writer, entry["writer"] = entry["writer"], None
+                ready = entry["ready"]
+                self._recording_job(self._close_recording, writer, ready)
                 entry["active"] = False
-            if self.active_broadcast_id == bid:
+            if self.active_broadcast_id == bid and not self.live_paused:
                 self.live_stream_closed = True
-                if not self.live_queue:
-                    self.live_paused = True
-                    self.live_last_chunk = b""
-                    self.live_gap_repeats = 0
-                    self.playing = False
+                self.live_resume_eligible = True
             self._cleanup_expired_locked()
-        self._live_frame_event.set()
         self._notify()
+        if ready is not None and wait_for_recording:
+            ready.wait(3)
+        return True
 
     def start_live(self, broadcast_id):
         bid = str(broadcast_id or "").strip()
         if not bid:
             return False
-        with self.lock:
-            if self.device is not None and self.mode != "live":
-                self._close_device_locked()
-            self.current_path = ""
-            self.mode = "live"
-            self.active_broadcast_id = bid
-            self.live_paused = False
-            self.live_stream_closed = False
-            self.live_queue.clear()
-            self.live_last_chunk = b""
-            self.live_gap_repeats = 0
-            self.playing = self._start_live_device_locked()
+        with self.device_lock:
+            with self.lock:
+                audio_format = self.recordings.get(bid, {}).get("format", (8000, 1))
+                reuse = self.mode == "live" and self.live_format == audio_format
+            if not reuse:
+                self.stop()
+            with self.lock:
+                self.current_path = ""
+                self.mode = "live"
+                self.active_broadcast_id = bid
+                self.live_format = audio_format
+                self.live_paused = False
+                self.live_stream_closed = False
+                self.live_resume_eligible = False
+                self.live_queue.clear()
+                self.live_buffering = True
+                self.live_target_buffer_ms = 80
+            started = self._start_live_device()
+            with self.lock:
+                self.playing = started
+            if not started:
+                self._close_device()
+            if miniaudio is not None and self.live_watchdog is None:
+                self.live_watchdog = threading.Thread(target=self._watch_live_device, daemon=True)
+                self.live_watchdog.start()
         self._notify()
-        self._live_frame_event.set()
-        return self.playing
+        return started
 
     def stop_live(self):
         with self.lock:
@@ -1217,11 +1265,9 @@ class AudioPlayer:
                 return
             self.live_paused = True
             self.live_stream_closed = True
+            self.live_resume_eligible = False
             self.live_queue.clear()
-            self.live_last_chunk = b""
-            self.live_gap_repeats = 0
             self.playing = False
-            self._live_frame_event.set()
         self._notify()
 
     def play_recording(self, broadcast_id):
@@ -1231,42 +1277,65 @@ class AudioPlayer:
         with self.lock:
             entry = self.recordings.get(bid)
             path = str((entry or {}).get("path") or "")
-            if (
-                self.mode == "file"
-                and self.playing
-                and path
-                and str(self.current_path or "") == path
-            ):
-                self.stop()
-                return False
+            ready = entry["ready"] if entry and not entry["active"] else None
+            playing = self.mode == "file" and self.playing and path and str(self.current_path or "") == path
+        if playing:
+            self.stop()
+            return False
         if not path or not os.path.isfile(path):
+            return False
+        if ready is not None and not ready.wait(3):
             return False
         return self.play_file(path)
 
     def play_file(self, path):
-        self.stop()
-        with self.lock:
-            self.current_path = path
-            self.mode = "file"
+        with self.device_lock:
+            self.stop()
             if miniaudio is not None:
                 try:
                     stream = miniaudio.stream_file(path)
-                    self.device = miniaudio.PlaybackDevice()
-                    self.device.start(stream)
-                    self.playing = True
+                    device = miniaudio.PlaybackDevice()
+                    with self.lock:
+                        self.device = device
+                        self.current_path = path
+                        self.mode = "file"
+                        self.playing = True
+                    playback = self._file_generator(stream, device)
+                    next(playback)
+                    device.start(playback)
                     self._notify()
                     return True
-                except Exception:
-                    self.device = None
+                except Exception as exc:
+                    debug_log("audio", f"Could not play recording: {exc}")
+                    self.stop()
             if winsound is not None and path.lower().endswith(".wav"):
                 try:
                     winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
-                    self.playing = True
+                    with self.lock:
+                        self.current_path = path
+                        self.mode = "file"
+                        self.playing = True
                     self._notify()
                     return True
                 except Exception:
                     pass
         return False
+
+    def _file_generator(self, stream, device):
+        frames = yield b""
+        while True:
+            try:
+                samples = stream.send(frames)
+            except StopIteration:
+                break
+            frames = yield samples
+
+        def finished():
+            with self.device_lock:
+                if self.device is device:
+                    self.stop()
+
+        threading.Thread(target=finished, daemon=True).start()
 
     def replay(self):
         if self.current_path and os.path.isfile(self.current_path):
@@ -1293,9 +1362,9 @@ class AudioPlayer:
             with self.lock:
                 if self.mode == "live" and self.active_broadcast_id == bid and not self.live_paused:
                     self.live_paused = True
+                    self.live_resume_eligible = False
                     self.live_queue.clear()
                     self.playing = False
-                    self._live_frame_event.set()
                     notify = True
             if notify:
                 self._notify()
@@ -1326,44 +1395,52 @@ class AudioPlayer:
                 "mode": str(self.mode or "idle"),
                 "broadcast_id": str(self.active_broadcast_id or ""),
                 "paused": bool(self.live_paused),
+                "closed": bool(self.live_stream_closed),
                 "playing": bool(self.playing),
             }
 
     def stop(self):
-        with self.lock:
-            self.live_stop_event.set()
-            self.live_queue.clear()
-            self.live_stream_closed = True
-            self.live_last_chunk = b""
-            self.live_gap_repeats = 0
-            self._live_frame_event.set()
-            self.mode = "idle"
-            self.active_broadcast_id = ""
-            self.live_paused = False
-            if self.device is not None:
-                try:
-                    self.device.close()
-                except Exception:
-                    pass
-                self.device = None
+        with self.device_lock:
+            with self.lock:
+                self.live_stop_event.set()
+                self.live_queue.clear()
+                self.live_stream_closed = True
+                self.live_resume_eligible = False
+                self.live_buffering = True
+                self.mode = "idle"
+                self.active_broadcast_id = ""
+                self.live_paused = False
+                self.playing = False
+            self._close_device()
             if winsound is not None:
                 try:
                     winsound.PlaySound(None, winsound.SND_PURGE)
                 except Exception:
                     pass
-            self.playing = False
         self._notify()
 
 
 class WebSocketClient:
-    def __init__(self, origin, token, on_broadcast, on_audio_frame=None, on_audio_end=None):
+    def __init__(
+        self, origin, token, on_broadcast, on_audio_frame=None, on_audio_end=None,
+        on_audio_format=None, on_stream_sync=None, prefer_pcm=True, resume_streams=(),
+    ):
         self.origin = origin
         self.token = token
         self.on_broadcast = on_broadcast
         self.on_audio_frame = on_audio_frame
         self.on_audio_end = on_audio_end
+        self.on_audio_format = on_audio_format
+        self.on_stream_sync = on_stream_sync
+        self.prefer_pcm = prefer_pcm
+        self.resume_streams = tuple(resume_streams)[:32]
+        self.retry_pcm_at = 0.0
+        self.audio_codecs = {}
         self.sock = None
         self.stop_event = threading.Event()
+        self.send_lock = threading.Lock()
+        self.read_buffer = bytearray()
+        self.active_streams = set()
 
     def connect(self):
         parsed = urllib.parse.urlparse(self.origin)
@@ -1379,8 +1456,10 @@ class WebSocketClient:
             context = request_ssl_context(self.origin)
             raw = context.wrap_socket(raw, server_hostname=host)
         key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+        codec_query = "&audio_codec=pcm_s16le_48k_stereo&adaptive_audio=1" if self.prefer_pcm else "&audio_codec=mulaw&adaptive_audio=1"
+        resume_query = "".join("&resume=" + urllib.parse.quote(bid, safe="") for bid in self.resume_streams)
         handshake = (
-            f"GET /desktop/ws?token={urllib.parse.quote(self.token)} HTTP/1.1\r\n"
+            f"GET /desktop/ws?token={urllib.parse.quote(self.token)}{codec_query}{resume_query} HTTP/1.1\r\n"
             f"Host: {host}:{port}\r\n"
             "Upgrade: websocket\r\n"
             "Connection: Upgrade\r\n"
@@ -1391,18 +1470,19 @@ class WebSocketClient:
         )
         raw.sendall(handshake.encode("ascii"))
         response = b""
-        while b"\r\n\r\n" not in response:
+        while b"\r\n\r\n" not in response and len(response) < 65536:
             chunk = raw.recv(4096)
             if not chunk:
                 break
             response += chunk
         status_line = response.split(b"\r\n", 1)[0].decode("ascii", "replace")
-        if "101" not in status_line:
+        if b"\r\n\r\n" not in response or "101" not in status_line:
             raw.close()
             if "401" in status_line:
                 raise PermissionError("Unauthorized")
             raise ConnectionError(status_line)
         raw.settimeout(45)
+        self.read_buffer.extend(response.partition(b"\r\n\r\n")[2])
         self.sock = raw
 
     def send_frame(self, opcode, payload=b""):
@@ -1421,15 +1501,17 @@ class WebSocketClient:
             header.extend(struct.pack("!Q", length))
         header.extend(mask)
         masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-        self.sock.sendall(bytes(header) + masked)
+        with self.send_lock:
+            self.sock.sendall(bytes(header) + masked)
 
     def read_exact(self, count):
-        data = b""
-        while len(data) < count:
-            chunk = self.sock.recv(count - len(data))
+        while len(self.read_buffer) < count:
+            chunk = self.sock.recv(max(4096, count - len(self.read_buffer)))
             if not chunk:
                 raise ConnectionError("Connection closed")
-            data += chunk
+            self.read_buffer.extend(chunk)
+        data = bytes(self.read_buffer[:count])
+        del self.read_buffer[:count]
         return data
 
     def read_frame(self):
@@ -1441,6 +1523,8 @@ class WebSocketClient:
             length = struct.unpack("!H", self.read_exact(2))[0]
         elif length == 127:
             length = struct.unpack("!Q", self.read_exact(8))[0]
+        if length > 1024 * 1024:
+            raise ConnectionError("Oversized WebSocket message")
         mask = self.read_exact(4) if masked else b""
         payload = self.read_exact(length) if length else b""
         if masked:
@@ -1453,8 +1537,6 @@ class WebSocketClient:
         while not self.stop_event.is_set():
             try:
                 opcode, payload = self.read_frame()
-            except socket.timeout:
-                continue
             except Exception:
                 break
             if opcode == 0x8:
@@ -1470,8 +1552,26 @@ class WebSocketClient:
                     message = json.loads(payload.decode("utf-8"))
                 except Exception:
                     continue
+                if not isinstance(message, dict):
+                    continue
+                if message.get("type") == "stream_sync" and self.on_stream_sync:
+                    self.on_stream_sync(self.active_streams)
                 if message.get("type") == "broadcast":
-                    self.on_broadcast(message)
+                    if message.get("has_audio") and not message.get("late") and message.get("audio_mode") in {"live", "websocket", "mulaw", "ulaw"}:
+                        bid = str(message.get("broadcast_id") or "")
+                        self.active_streams.add(bid)
+                        self.audio_codecs[bid] = str(message.get("audio_codec") or "mulaw").lower()
+                    try:
+                        self.on_broadcast(message)
+                    except Exception as exc:
+                        debug_log("websocket", f"Broadcast handler failed: {exc}")
+                elif message.get("type") == "rtp_stream" and message.get("command") == "start":
+                    bid = str(message.get("broadcast_id") or "")
+                    codec = str(message.get("audio_codec") or "").lower()
+                    if bid in self.audio_codecs and codec in {"pcm_s16le_48k_stereo", "mulaw"}:
+                        if self.audio_codecs[bid] != codec and self.on_audio_format:
+                            self.on_audio_format(bid, codec)
+                        self.audio_codecs[bid] = codec
                 continue
             if opcode == 0x2 and len(payload) >= 33:
                 packet_type = chr(payload[0])
@@ -1482,15 +1582,20 @@ class WebSocketClient:
                         self.on_audio_frame(broadcast_id, frame)
                     except Exception:
                         pass
-                elif packet_type == "E" and self.on_audio_end is not None:
-                    try:
-                        self.on_audio_end(broadcast_id)
-                    except Exception:
-                        pass
+                elif packet_type == "E":
+                    self.active_streams.discard(broadcast_id)
+                    self.audio_codecs.pop(broadcast_id, None)
+                    if self.on_audio_end is not None:
+                        try:
+                            self.on_audio_end(broadcast_id)
+                        except Exception:
+                            pass
 
     def ping_loop(self):
-        while not self.stop_event.is_set():
-            time.sleep(20)
+        while not self.stop_event.wait(20):
+            if self.retry_pcm_at and time.monotonic() >= self.retry_pcm_at and not self.active_streams:
+                self.close()
+                break
             try:
                 self.send_frame(0x1, json.dumps({"type": "ping"}))
             except Exception:
@@ -1498,16 +1603,13 @@ class WebSocketClient:
 
     def close(self):
         self.stop_event.set()
-        if self.sock is not None:
+        sock, self.sock = self.sock, None
+        if sock is not None:
             try:
-                self.send_frame(0x8)
-            except Exception:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
                 pass
-            try:
-                self.sock.close()
-            except Exception:
-                pass
-            self.sock = None
+            sock.close()
 
 
 def desktop_token_identity(token):
@@ -1590,7 +1692,16 @@ body{margin:0;background:__COLOR__;color:__TEXT__;font-family:Roboto,Arial,sans-
 #close.ready{visibility:visible;}
 #close:hover{background:rgba(0,0,0,0.42);}
 #close:disabled{opacity:0.45;cursor:not-allowed;}
-#content{width:100%;max-width:90vw;min-height:0;max-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;}
+__FONT_CSS__
+#content{width:100%;max-width:90vw;min-height:0;max-height:100%;display:grid;gap:16px;overflow:auto;}
+.popup-copy{min-width:0;}
+.popup-copy .short,.popup-copy .long{font-family:var(--broadcast-font, inherit);}
+#broadcast-image{display:block;max-width:100%;max-height:36vh;object-fit:contain;margin:auto;}
+@media(min-width:760px) and (min-aspect-ratio: 4/3){
+  #content:has(#broadcast-image){grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:center;}
+  #content:has(#broadcast-image) .popup-copy{text-align:left;}
+  #broadcast-image{max-height:65vh;}
+}
 #icon{width:min(92px,14vh);height:min(92px,14vh);object-fit:contain;margin:0 0 clamp(10px,2vh,18px);flex:0 0 auto;}
 .short{font-size:clamp(1.85rem,5.2vh,3rem);font-weight:500;max-width:85vw;line-height:1.25;white-space:pre-wrap;overflow-wrap:anywhere;flex:0 0 auto;}
 .name{position:fixed;bottom:24px;left:24px;max-width:45vw;text-align:left;font-size:1.1em;opacity:0.9;white-space:pre-wrap;overflow-wrap:anywhere;z-index:10;}
@@ -1601,9 +1712,13 @@ body{margin:0;background:__COLOR__;color:__TEXT__;font-family:Roboto,Arial,sans-
 </style></head><body>
 <button id="close" disabled>&#10005;</button>
 <div id="content">
+<div class="popup-copy">
 __ICON__
 <div class="short">__SHORT__</div>
 <div class="long">__LONG__</div>
+__ENGAGEMENT__
+</div>
+__IMAGE__
 </div>
 __NAME__
 <div class="meta">__META__</div>
@@ -1617,37 +1732,6 @@ document.querySelectorAll('[data-ts]').forEach(function(el){
   var d = new Date(el.getAttribute('data-ts').replace(' ', 'T'));
   if (!isNaN(d.getTime())) el.textContent = d.toLocaleString();
 });
-function numberValue(value){
-  var parsed = parseFloat(value);
-  return isNaN(parsed) ? 0 : parsed;
-}
-function elementOuterHeight(el){
-  if (!el) return 0;
-  var rect = el.getBoundingClientRect();
-  var style = window.getComputedStyle(el);
-  return rect.height + numberValue(style.marginTop) + numberValue(style.marginBottom);
-}
-function fitLongMessage(){
-  var longMessage = document.querySelector('.long');
-  var content = document.getElementById('content');
-  if (!longMessage || !content) return;
-  var viewportHeight = window.innerHeight || document.documentElement.clientHeight || 600;
-  var bodyStyle = window.getComputedStyle(document.body);
-  var reserved = numberValue(bodyStyle.paddingTop) + numberValue(bodyStyle.paddingBottom) + 32;
-  Array.prototype.forEach.call(content.children, function(el){
-    if (el !== longMessage) reserved += elementOuterHeight(el);
-  });
-  var meta = document.querySelector('.meta');
-  var name = document.querySelector('.name');
-  reserved += Math.min(140, Math.max(elementOuterHeight(meta), elementOuterHeight(name)) + 18);
-  var maxHeight = Math.max(96, Math.floor(Math.min(viewportHeight * 0.58, viewportHeight - reserved)));
-  longMessage.style.maxHeight = maxHeight + 'px';
-  longMessage.style.overflowY = longMessage.scrollHeight > longMessage.clientHeight + 2 ? 'auto' : 'visible';
-}
-window.addEventListener('resize', fitLongMessage);
-setTimeout(fitLongMessage, 0);
-setTimeout(fitLongMessage, 150);
-setTimeout(fitLongMessage, 600);
 function tryClose(){
   if (button.disabled) return;
   var api = window.pywebview && window.pywebview.api;
@@ -2378,6 +2462,7 @@ class AppSettingsWindow:
         startup_managed = "launch_at_startup" in self.app.policies
         uac_managed = "require_uac" in self.app.policies
         kerberos_managed = "kerberos_auto_login_policy" in self.app.policies
+        debug_managed = "debug" in self.app.policies
         server_address = str(
             self.app.policies.get("server_address")
             or self.app.config.get("server_input")
@@ -2397,6 +2482,7 @@ class AppSettingsWindow:
 
         startup_var = tk.BooleanVar(value=bool(self.app.policies.get("launch_at_startup", startup_enabled())))
         uac_var = tk.BooleanVar(value=bool(self.app.policies.get("require_uac", self.app.config.get("require_uac"))))
+        debug_var = tk.BooleanVar(value=bool(self.app.policies.get("debug", self.app.config.get("debug", False))))
 
         def update_startup():
             if not startup_managed:
@@ -2406,6 +2492,17 @@ class AppSettingsWindow:
             if not uac_managed:
                 self.app.config["require_uac"] = bool(uac_var.get())
                 save_config(self.app.config)
+
+        def update_debug():
+            if debug_managed:
+                return
+            enabled = bool(debug_var.get())
+            if enabled and not uac_approved():
+                debug_var.set(False)
+                return
+            self.app.config["debug"] = enabled
+            set_debug_logging(enabled)
+            save_config(self.app.config)
 
         def checkbox_row(text, variable, command, managed):
             row = tk.Frame(general_card, bg=card_bg)
@@ -2423,6 +2520,7 @@ class AppSettingsWindow:
 
         checkbox_row("Launch at startup", startup_var, update_startup, startup_managed)
         checkbox_row("Require administrator for App Settings", uac_var, update_uac, uac_managed)
+        checkbox_row("Debug", debug_var, update_debug, debug_managed)
 
         if kerberos_managed:
             kerberos_names = {
@@ -2861,6 +2959,7 @@ class ClientApp:
     def __init__(self):
         self.config = load_config()
         self.policies = load_group_policy()
+        set_debug_logging(bool(self.policies.get("debug", self.config.get("debug", False))))
         remove_redundant_user_startup_entry()
         if "launch_at_startup" in self.policies:
             set_startup_enabled(bool(self.policies["launch_at_startup"]))
@@ -2931,7 +3030,8 @@ class ClientApp:
         self.error_retry_stop = threading.Event()
         self.error_lock = threading.Lock()
         self.reconnect_stop = threading.Event()
-        self.seen_broadcasts = set()
+        self.seen_broadcasts = {}
+        self.audio_only_broadcasts = set()
         self.tk_lock = threading.Lock()
         self.toasts = None
         self.receive_flash_until = 0.0
@@ -3468,7 +3568,7 @@ class ClientApp:
         threading.Thread(target=self.tray.run, daemon=True).start()
         self.toasts = ToastCenter(self)
 
-    def set_status(self, connected):
+    def set_status(self, connected, *, preserve_broadcasts=False):
         connected = bool(connected)
         was_connected = self.connected
         self.connected = connected
@@ -3482,7 +3582,8 @@ class ClientApp:
                     "You will now be able to receive pages and emergency notifications.",
                 )
         else:
-            self.end_incoming_broadcast("")
+            if not preserve_broadcasts:
+                self.end_incoming_broadcast("")
             if self.disconnect_since is None:
                 self.disconnect_since = time.time()
             if not self.offline_notified and (time.time() - self.disconnect_since) >= 30:
@@ -4131,6 +4232,7 @@ html,body{{height:100%;margin:0}} body{{background:{bg};color:{fg};font-family:"
             self.ws.close()
             self.ws = None
         self.audio.stop()
+        self.end_incoming_broadcast("")
         self.clear_webview_storage()
         self.token = ""
         self.refresh_token = ""
@@ -4717,6 +4819,7 @@ html,body{{height:100%;margin:0}} body{{background:{bg};color:{fg};font-family:"
                 pass
             self.ws = None
         self.audio.stop()
+        self.end_incoming_broadcast("")
         self.clear_webview_storage()
         self.token = ""
         self.refresh_token = ""
@@ -4753,21 +4856,44 @@ html,body{{height:100%;margin:0}} body{{background:{bg};color:{fg};font-family:"
     def reconnect_loop(self):
         delay = 2
         stop = self.reconnect_stop
+        pcm_retry_at = 0.0
+        last_origin = ""
+        last_user = None
+        interrupted_streams = {}
+
+        def reconcile(active_streams):
+            for bid, generation in list(interrupted_streams.items()):
+                if bid not in active_streams:
+                    self.handle_audio_end(bid, generation)
+            interrupted_streams.clear()
+
         while not stop.is_set():
             if not self.origin or not self.token:
                 time.sleep(2)
                 continue
+            user_id = desktop_token_identity(self.token)[0] or self.token
+            if self.origin != last_origin or user_id != last_user:
+                reconcile(set())
+                pcm_retry_at = 0.0
+                last_origin = self.origin
+                last_user = user_id
             client = WebSocketClient(
-                self.origin,
+                last_origin,
                 self.token,
                 self.handle_broadcast,
                 on_audio_frame=self.handle_audio_frame,
                 on_audio_end=self.handle_audio_end,
+                on_audio_format=self.audio.set_live_wire_codec,
+                on_stream_sync=reconcile,
+                prefer_pcm=time.monotonic() >= pcm_retry_at,
+                resume_streams=interrupted_streams,
             )
+            if not client.prefer_pcm:
+                client.retry_pcm_at = pcm_retry_at
             try:
                 client.connect()
             except ssl.SSLCertVerificationError:
-                self.set_status(False)
+                self.set_status(False, preserve_broadcasts=bool(interrupted_streams))
                 host = urllib.parse.urlparse(self.origin).hostname or ""
                 if host and host not in INSECURE_HOSTS and not self.cert_prompt_shown:
                     self.cert_prompt_shown = True
@@ -4789,12 +4915,12 @@ html,body{{height:100%;margin:0}} body{{background:{bg};color:{fg};font-family:"
             except PermissionError:
                 if client.token != str(self.token or ""):
                     continue
-                self.set_status(False)
+                self.set_status(False, preserve_broadcasts=bool(interrupted_streams))
                 self.handle_auth_failure(failed_token=client.token)
                 time.sleep(5)
                 continue
             except Exception:
-                self.set_status(False)
+                self.set_status(False, preserve_broadcasts=bool(interrupted_streams))
                 self.startup_check_done = True
                 time.sleep(min(delay, 30))
                 delay = min(delay * 2, 30)
@@ -4813,8 +4939,8 @@ html,body{{height:100%;margin:0}} body{{background:{bg};color:{fg};font-family:"
             if not stop.is_set():
                 if client.token != str(self.token or ""):
                     continue
-                self.set_status(False)
-            time.sleep(2)
+                self.set_status(False, preserve_broadcasts=bool(interrupted_streams))
+            stop.wait(0.25 if interrupted_streams else 2)
 
     def handle_auth_failure(self, failed_token=""):
         failed_token = str(failed_token or "")
@@ -4978,53 +5104,52 @@ html,body{{height:100%;margin:0}} body{{background:{bg};color:{fg};font-family:"
             return None
 
     def handle_broadcast(self, message):
+        if message.get("late"):
+            return
         broadcast_id = str(message.get("broadcast_id") or "")
         priority = str(message.get("priority") or "Normal").strip().lower()
-        if priority == "emergency":
-            state = self.audio.live_state()
-            if str(state.get("broadcast_id") or "") != broadcast_id:
-                self.end_incoming_broadcast(state.get("broadcast_id"))
-                self.audio.stop()
-        if broadcast_id:
+        audio_mode = str(message.get("audio_mode") or "").strip().lower()
+        live_audio = bool(
+            broadcast_id and message.get("has_audio") and not message.get("late")
+            and audio_mode in {"live", "websocket", "mulaw", "ulaw"}
+        )
+        if live_audio:
+            if message.get("audio_only"):
+                self.audio_only_broadcasts.add(broadcast_id)
             self.audio.register_broadcast(
                 broadcast_id,
                 expires=str(message.get("expires") or ""),
                 issued=str(message.get("issued") or ""),
+                codec=str(message.get("audio_codec") or "mulaw").strip().lower(),
             )
-            if bool(message.get("has_audio")) and not bool(message.get("late")):
-                audio_mode = str(message.get("audio_mode") or "").strip().lower()
-                if audio_mode in {"live", "websocket", "mulaw", "ulaw"}:
-                    live_state = self.audio.live_state()
-                    same_live = bool(
-                        live_state.get("mode") == "live"
-                        and str(live_state.get("broadcast_id") or "") == broadcast_id
-                    )
-                    if not same_live:
-                        self.audio.start_live(broadcast_id)
+            live_state = self.audio.live_state()
+            if live_state.get("broadcast_id") != broadcast_id or live_state.get("closed"):
+                self.audio.start_live(broadcast_id)
         duplicate = bool(broadcast_id and broadcast_id in self.seen_broadcasts)
         if broadcast_id and not duplicate:
-            self.seen_broadcasts.add(broadcast_id)
+            self.seen_broadcasts[broadcast_id] = None
+            if len(self.seen_broadcasts) > 4096:
+                del self.seen_broadcasts[next(iter(self.seen_broadcasts))]
         self.set_product_name(message.get("product_name") or self.product_name)
         if duplicate:
+            if live_audio:
+                self.begin_incoming_broadcast(broadcast_id, live_audio=True)
             return
-        if message.get("late"):
+        if message.get("desktop_notification") is False and priority != "emergency":
+            if live_audio:
+                self.begin_incoming_broadcast(broadcast_id, live_audio=True)
             return
-        audio_mode = str(message.get("audio_mode") or "").strip().lower()
-        live_audio = bool(
-            message.get("has_audio")
-            and audio_mode in {"live", "websocket", "mulaw", "ulaw"}
-        )
         self.begin_incoming_broadcast(broadcast_id, live_audio=live_audio)
         shortmessage = str(message.get("shortmessage") or "").strip()
         longmessage = str(message.get("longmessage") or "").strip()
         has_audio = bool(message.get("has_audio"))
         has_text = bool(shortmessage or longmessage)
-        if not has_text:
+        if not has_text and not (priority == "emergency" and message.get("has_image")):
             return
         if priority == "emergency":
-            self.show_emergency_popup(message)
+            threading.Thread(target=self.show_emergency_popup, args=(message,), daemon=True).start()
         elif priority == "high":
-            self.handle_high_priority(message)
+            threading.Thread(target=self.handle_high_priority, args=(message,), daemon=True).start()
         else:
             def show_toast_async():
                 icon_path = toast_safe_icon(self.download_icon(broadcast_id, message.get("icon"))) or app_toast_png_path()
@@ -5043,12 +5168,19 @@ html,body{{height:100%;margin:0}} body{{background:{bg};color:{fg};font-family:"
             threading.Thread(target=show_toast_async, daemon=True).start()
 
     def handle_audio_frame(self, broadcast_id, frame):
-        self.audio.push_live_frame(str(broadcast_id or "").strip(), frame)
+        bid = str(broadcast_id or "").strip()
+        self.audio.resume_interrupted_audio(bid)
+        self.audio.push_live_frame(bid, frame)
 
-    def handle_audio_end(self, broadcast_id):
+    def handle_audio_end(self, broadcast_id, generation=None):
         broadcast_id = str(broadcast_id or "").strip()
-        self.audio.end_live_stream(broadcast_id)
-        self.end_incoming_broadcast(broadcast_id)
+        if self.audio.end_live_stream(broadcast_id, generation=generation, wait_for_recording=False):
+            self.end_incoming_broadcast(broadcast_id)
+            if broadcast_id in self.audio_only_broadcasts:
+                self.audio_only_broadcasts.discard(broadcast_id)
+                if generation is None and str(self.role or "").lower() != "guest":
+                    threading.Thread(target=self.broadcast_engagement,
+                                     args=(broadcast_id, {"action": "seen"}), daemon=True).start()
 
     def handle_high_priority(self, message):
         prev = 0
@@ -5066,6 +5198,64 @@ html,body{{height:100%;margin:0}} body{{background:{bg};color:{fg};font-family:"
                 except Exception:
                     pass
             threading.Thread(target=restore_focus, daemon=True).start()
+
+    def emergency_visual_data(self, broadcast_id, media):
+        if not broadcast_id:
+            return ""
+        path = f"/desktop/broadcasts/{urllib.parse.quote(broadcast_id, safe='')}/{media}"
+        url = self.origin.rstrip("/") + path
+        request = urllib.request.Request(url, headers={DESKTOP_CLIENT_HEADER: "1"})
+        if self.token:
+            request.add_header("Authorization", "Bearer " + self.token)
+        allowed = {"image/png", "image/jpeg", "image/bmp"} if media == "image" else {"font/ttf", "font/otf"}
+        limit = 25 * 1024 * 1024
+        try:
+            with urllib.request.urlopen(request, timeout=5, context=request_ssl_context(url)) as response:
+                mime = response.headers.get_content_type()
+                if mime not in allowed:
+                    return ""
+                data = response.read(limit + 1)
+                if not data or len(data) > limit:
+                    return ""
+                return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+        except Exception:
+            return ""
+
+    def emergency_engagement_html(self, message):
+        bid = str(message.get("broadcast_id") or "")
+        if str(self.role or "").lower() == "guest" or not bid or "collect_responses" not in message:
+            return ""
+        actions = []
+        if not message.get("audio_only") or message.get("response_required"):
+            actions.append('<button type="button" class="ops-engage-button" data-engage="acknowledge">&#10003; Acknowledge</button>')
+        if message.get("collect_responses"):
+            actions.append('<button type="button" class="ops-engage-button ops-respond" data-engage="respond">RESPOND</button>')
+        if not actions:
+            return ""
+        origin = html_escape(self.origin.rstrip("/"))
+        return (
+            f'<link rel="stylesheet" href="{origin}/assets/broadcast-engagement.css">'
+            '<script>window.__opsEmergencyEngagement = true;</script>'
+            f'<script defer src="{origin}/assets/broadcast-engagement.js"></script>'
+            f'<div class="ops-engage-actions" data-engage-id="{html_escape(bid)}">{"".join(actions)}</div>'
+        )
+
+    def broadcast_engagement(self, broadcast_id, data=None):
+        path = "/desktop/broadcasts/" + urllib.parse.quote(str(broadcast_id), safe="") + "/engagement"
+        try:
+            payload, _url = http_json(self.origin, path, "POST" if data is not None else "GET",
+                                      token=self.token, body=data)
+            return payload
+        except urllib.error.HTTPError as exc:
+            try:
+                error = json.loads(exc.read().decode("utf-8"))
+                if isinstance(error, dict):
+                    return error
+            except (ValueError, OSError):
+                pass
+        except (OSError, ValueError):
+            pass
+        return {"error": "This broadcast is unavailable."}
 
     def show_emergency_popup(self, message):
         popup_id = secrets.token_hex(8)
@@ -5092,20 +5282,43 @@ html,body{{height:100%;margin:0}} body{{background:{bg};color:{fg};font-family:"
                 icon_html = f'<img id="icon" src="data:{mime};base64,{base64.b64encode(raw).decode("ascii")}" alt="">'
             except Exception:
                 icon_html = ""
+        broadcast_id = str(message.get("broadcast_id") or "")
+        image = self.emergency_visual_data(broadcast_id, "image") if message.get("has_image") else ""
+        font = self.emergency_visual_data(broadcast_id, "font") if message.get("has_font") else ""
+        image_html = f'<img id="broadcast-image" src="{image}" alt="Broadcast image">' if image else ""
+        font_css = (f'@font-face{{font-family:BroadcastFont;src:url("{font}");font-display:swap}}'
+                    ':root{--broadcast-font:BroadcastFont,Roboto,Arial,sans-serif}') if font else ""
         name_html = f'<div class="name">{html_escape(name)}</div>' if name else ""
         html = (
             EMERGENCY_POPUP_HTML
             .replace("__COLOR__", color)
             .replace("__TEXT__", text_color)
             .replace("__ICON__", icon_html)
+            .replace("__IMAGE__", image_html)
+            .replace("__FONT_CSS__", font_css)
             .replace("__SHORT__", html_escape(message.get("shortmessage")))
             .replace("__NAME__", name_html)
             .replace("__LONG__", html_escape(message.get("longmessage")))
             .replace("__META__", " &middot; ".join(meta_parts))
             .replace("__POPUP_ID__", popup_id)
+            .replace("__ENGAGEMENT__", self.emergency_engagement_html(message))
         )
         popup_windows = []
         monitor_bounds = list(all_monitor_bounds())
+
+        app = self
+
+        class PopupApi:
+            def request_close_popup(self, requested_id):
+                if requested_id == popup_id:
+                    threading.Thread(target=app.confirm_close_emergency, args=(popup_id,), daemon=True).start()
+
+            def broadcast_engagement(self, requested_id, data=None):
+                if requested_id != broadcast_id:
+                    return {"error": "This broadcast is unavailable."}
+                return app.broadcast_engagement(requested_id, data)
+
+        popup_api = PopupApi()
 
         def create_popups(_win):
             created = []
@@ -5113,7 +5326,7 @@ html,body{{height:100%;margin:0}} body{{background:{bg};color:{fg};font-family:"
                 popup = webview.create_window(
                     self.product_name,
                     html=html,
-                    js_api=self.build_api(),
+                    js_api=popup_api,
                     x=int(bounds["x"]),
                     y=int(bounds["y"]),
                     width=max(1, int(bounds["width"])),
